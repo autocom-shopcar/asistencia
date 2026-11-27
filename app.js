@@ -1,6 +1,11 @@
 // Asistencia · kiosco de checadas con reconocimiento facial para Shop Car.
 // Una tablet fija por localidad, con prueba de vida (parpadeo o giro de cabeza).
 //
+// Versión 3 (2026-11-27): sin temporizador al confirmar (solo registra al tocar
+// el tipo) y pensada para señal débil: arranca con los datos guardados, cada
+// llamada al servidor tiene tiempo máximo y el service worker sirve la app desde
+// la caché. Las checadas sin señal se guardan y suben solas al volver la red.
+//
 // Versión 2 (migración 237 de Shop Car): quien IDENTIFICA es el servidor, no la
 // tablet. La tablet solo calcula el vector de la cara que tiene enfrente y lo
 // manda; ya no descarga ni guarda los rostros del personal. El único vector que
@@ -14,7 +19,7 @@
 //    Car queda como "sin reconocer").
 import * as faceapi from './lib/face-api.esm.js';
 
-const VERSION = 'asistencia-2';
+const VERSION = 'asistencia-3';
 const CFG = window.SHOPCAR;
 
 // Misma persona antes y después de la prueba de vida (comparación local entre
@@ -22,9 +27,10 @@ const CFG = window.SHOPCAR;
 const MISMA_PERSONA = 0.48;
 const MUESTRAS_REGISTRO = 5;
 const RETO_MS = 7000;
-const CONFIRMAR_MS = 6000;
-const CONFIRMAR_SIN_SENAL_MS = 15000; // sin señal no hay sugerencia: más tiempo para elegir
-const SIN_AUTO_MIN = 20;       // si checó hace menos, no se registra sola la siguiente
+// v3: sin temporizador de confirmación (antes registraba lo sugerido a los
+// 6 s). Solo se cancela si nadie toca nada en 60 s.
+const ABANDONO_MS = 60 * 1000;
+const SIN_AUTO_MIN = 20;       // si checó hace menos, se le avisa antes de que toque otro tipo
 const DESCANSO_MS = 90 * 1000; // tras atender a alguien, no volver a preguntarle por 90 s
 const descanso = new Map();    // empleado_id → hasta cuándo no se le vuelve a preguntar
 let descansoSinSenal = [];     // [{ descriptor, hasta }] solo en memoria, para el mismo caso sin señal
@@ -136,15 +142,29 @@ function revisarSinContacto() {
 }
 
 // ------------------------------------------------------------------ Shop Car
+// v3: cada llamada tiene un tiempo máximo. Con señal débil (unidades móviles)
+// fetch puede quedarse colgado minutos sin fallar; así la app pasa al modo sin
+// señal en segundos en vez de quedarse "pensando". Enviar el lote de checadas
+// (con fotos) tiene más margen.
+const ESPERA_MS = { asistencia_kiosco_identificar: 6000, asistencia_kiosco_checar: 30000 };
+const ESPERA_DEFAULT_MS = 15000;
 async function rpc(nombre, args) {
   if (PRUEBA_SIN_SENAL && nombre !== 'asistencia_kiosco_vincular') throw new TypeError('Sin señal (prueba)');
   const r = await fetch(`${CFG.url}/rest/v1/rpc/${nombre}`, {
     method: 'POST',
     headers: { apikey: CFG.anonKey, Authorization: `Bearer ${CFG.anonKey}`, 'Content-Type': 'application/json' },
     body: JSON.stringify(args),
+    signal: AbortSignal.timeout(ESPERA_MS[nombre] ?? ESPERA_DEFAULT_MS),
   });
   const texto = await r.text();
-  const cuerpo = texto ? JSON.parse(texto) : null;
+  let cuerpo = null;
+  try {
+    cuerpo = texto ? JSON.parse(texto) : null;
+  } catch {
+    // Llegó algo que no es de Shop Car (p. ej. la página de un portal de wifi):
+    // se trata igual que sin señal.
+    throw new TypeError('Respuesta que no es de Shop Car');
+  }
   if (!r.ok) {
     // Incluye el PIN incorrecto (401) y la tablet bloqueada por intentos (423):
     // el servidor regresa { code, message } y aquí se trata como error.
@@ -159,7 +179,8 @@ async function rpc(nombre, args) {
   if ('p_token' in args || nombre === 'asistencia_kiosco_vincular') localStorage.setItem(CLAVE_CONTACTO, String(Date.now()));
   return cuerpo;
 }
-const sinSenal = (e) => e instanceof TypeError; // fetch falló: no hay red
+// fetch falló (no hay red) o se acabó el tiempo de espera (señal débil).
+const sinSenal = (e) => e instanceof TypeError || e?.name === 'TimeoutError' || e?.name === 'AbortError';
 
 // ------------------------------------------------------------------ estado
 let token = localStorage.getItem(CLAVE_TOKEN);
@@ -210,16 +231,25 @@ async function abrirKiosco() {
   pintarEncabezado();
   iniciarGps();
   pedirPantallaEncendida();
-  try {
-    await descargarDatos();
-  } catch (e) {
-    if (borrada) return;
-    if (!datos) {
-      $('cargando').textContent = 'Sin conexión y sin datos guardados. Conecta la tablet a internet.';
+  // v3: si ya hay datos guardados, el kiosco arranca de inmediato con ellos y
+  // los actualiza en segundo plano (antes esperaba al servidor primero y, con
+  // señal débil, la app parecía no abrir). Solo la primera vez, sin datos, hay
+  // que esperar a descargarlos.
+  const actualizar = descargarDatos().catch((e) => {
+    if (sinSenal(e)) { enLinea = false; pintarRed(); }
+    throw e;
+  });
+  if (!datos) {
+    try {
+      await actualizar;
+    } catch {
+      if (borrada) return;
+      $('cargando').textContent = 'Sin conexión y sin datos guardados. La primera vez la tablet necesita internet.';
       return;
     }
-    // Arrancó sin señal: que el indicador lo diga desde el principio.
-    if (sinSenal(e)) enLinea = false;
+  } else {
+    actualizar.catch(() => {});
+    if (!navigator.onLine) enLinea = false;
   }
   pintarRed();
   await cargarModelos();
@@ -369,6 +399,12 @@ function caraPrincipal(dets) {
 // ¿Quién es? Lo decide el servidor. Regresa { quien } si lo reconoció,
 // { noReconocido: true } si no, o { sinSenal: true } si no hay red.
 async function identificar(descriptor) {
+  // v3: si el sistema ya sabe que no hay red, ni lo intenta (directo al modo sin señal).
+  if (!navigator.onLine || PRUEBA_SIN_SENAL) {
+    enLinea = false;
+    pintarRed();
+    return { sinSenal: true };
+  }
   try {
     const r = await rpc('asistencia_kiosco_identificar', { p_token: token, p_descriptor: vector(descriptor) });
     enLinea = true;
@@ -549,7 +585,7 @@ function confirmar({ quien, reto, foto: imagen, descriptor }) {
     const fin = async (tipo) => {
       if (terminado) return;
       terminado = true;
-      clearTimeout(reloj);
+      clearTimeout(abandono);
       $('confirmar').classList.add('oculto');
       if (tipo) await registrar({ quien, reto, imagen, tipo, descriptor });
       listo();
@@ -564,17 +600,11 @@ function confirmar({ quien, reto, foto: imagen, descriptor }) {
     $('c-cancelar').textContent = quien ? 'No soy yo · Cancelar' : 'Cancelar';
     $('c-cancelar').onclick = () => fin(null);
 
-    // Si no toca nada: con señal se registra lo sugerido (salvo que acabe de
-    // checar); sin señal, se cancela.
-    const ms = quien ? CONFIRMAR_MS : CONFIRMAR_SIN_SENAL_MS;
-    const barra = $('c-barra');
-    barra.style.transition = 'none';
-    barra.style.transform = 'scaleX(1)';
-    requestAnimationFrame(() => {
-      barra.style.transition = `transform ${ms}ms linear`;
-      barra.style.transform = 'scaleX(0)';
-    });
-    const reloj = setTimeout(() => fin(quien && !reciente ? sugerido : null), ms);
+    // v3 (pedido 2026-11-27): ya NO hay temporizador que registre solo. La
+    // checada se hace únicamente cuando el empleado toca el tipo. Si se va sin
+    // tocar nada, a los ABANDONO_MS se CANCELA (nunca se registra) para que la
+    // tablet quede libre para el siguiente.
+    const abandono = setTimeout(() => fin(null), ABANDONO_MS);
     $('confirmar').classList.remove('oculto');
     sonido(880);
   });
@@ -669,7 +699,7 @@ async function enviarCola() {
   enviando = true;
   try {
     for (;;) {
-      const cola = (await todos('cola')).sort((a, b) => a.checada_at.localeCompare(b.checada_at)).slice(0, 50);
+      const cola = (await todos('cola')).sort((a, b) => a.checada_at.localeCompare(b.checada_at)).slice(0, 10); // v3: lotes chicos (antes 50) para que suban con señal débil
       if (!cola.length) break;
       // Al servidor solo va lo que espera (sin el contador de intentos local).
       const lote = cola.map(({ intentos, ...c }) => c);
