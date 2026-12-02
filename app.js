@@ -19,7 +19,8 @@
 //    Car queda como "sin reconocer").
 import * as faceapi from './lib/face-api.esm.js';
 
-const VERSION = 'asistencia-3';
+// En el APK se reporta "-apk" (Shop Car → Tablets muestra la versión de cada una).
+const VERSION = 'asistencia-3' + (window.AndroidAsistencia ? '-apk' : '');
 const CFG = window.SHOPCAR;
 
 // Misma persona antes y después de la prueba de vida (comparación local entre
@@ -57,9 +58,16 @@ const TEXTO_RETO = {
   GIRO_DERECHA: 'Gira la cabeza hacia tu derecha',
 };
 
-// Modo de prueba (solo en esta computadora): ?prueba=<imagen> usa una foto en lugar
-// de la cámara; &vida=1 da por buena la prueba de vida; &sinsenal=1 simula que no hay red.
-const LOCAL = ['localhost', '127.0.0.1'].includes(location.hostname);
+// APK de Android (2026-12-02): la app corre dentro de un WebView y Android
+// expone window.AndroidAsistencia. Ahí cada checada también se guarda del lado
+// nativo y un servicio la sube a Shop Car con red, aunque la app esté cerrada.
+// En el navegador (PWA) APK es null y nada de esto se usa.
+const APK = window.AndroidAsistencia || null;
+
+// Modo de prueba (solo en esta computadora o en el APK de prueba): ?prueba=<imagen>
+// usa una foto en lugar de la cámara; &vida=1 da por buena la prueba de vida;
+// &sinsenal=1 simula que no hay red.
+const LOCAL = ['localhost', '127.0.0.1'].includes(location.hostname) || !!APK?.esPrueba();
 const PARAMS = new URLSearchParams(location.search);
 const PRUEBA = LOCAL ? PARAMS.get('prueba') : null;
 const PRUEBA_VIDA = LOCAL && PARAMS.get('vida') === '1';
@@ -116,6 +124,7 @@ async function borrarTodo(motivo) {
   borrada = true;
   modo = 'pausa';
   try { borrarLocalStorage(); } catch { /* sin almacenamiento */ }
+  try { APK?.borrarTodo(); } catch { /* sin puente */ }
   try {
     await Promise.all(['kv', 'cola', 'locales'].map((s) => tx(s, 'readwrite', (o) => o.clear())));
   } catch { /* la base ya no está */ }
@@ -133,7 +142,9 @@ const MSG_DESVINCULADA = 'Esta tablet fue desvinculada desde Shop Car.';
 const MSG_SIN_CONTACTO = 'Esta tablet pasó más de 72 horas sin conectarse a Shop Car.';
 
 function revisarSinContacto() {
-  const ultimo = Number(localStorage.getItem(CLAVE_CONTACTO) || 0);
+  // APK: si el servicio de Android subió checadas con la app cerrada, eso
+  // también cuenta como contacto con Shop Car.
+  const ultimo = Math.max(Number(localStorage.getItem(CLAVE_CONTACTO) || 0), Number(APK?.ultimoContacto() || 0));
   if (token && ultimo && Date.now() - ultimo > SIN_CONTACTO_MAX_MS) {
     borrarTodo(MSG_SIN_CONTACTO);
     return true;
@@ -227,6 +238,8 @@ $('form-vincular').addEventListener('submit', async (ev) => {
 
 async function abrirKiosco() {
   pantalla('pantalla-kiosco');
+  // APK: Android necesita la conexión y el token para subir con la app cerrada.
+  APK?.configurar(CFG.url, CFG.anonKey, token);
   datos = (await kvGet('datos')) || null;
   pintarEncabezado();
   iniciarGps();
@@ -303,6 +316,22 @@ async function pintarRed() {
 }
 
 function iniciarGps() {
+  // APK: la ubicación la lee Android (el WebView en varios teléfonos no la recibe).
+  if (APK) {
+    const leer = () => {
+      const u = APK.ubicacion();
+      if (u === 'sin_permiso') { $('chip-gps').textContent = 'GPS sin permiso'; $('chip-gps').className = 'chip mal'; return; }
+      if (!u) { $('chip-gps').textContent = 'Buscando GPS…'; $('chip-gps').className = 'chip'; return; }
+      const l = JSON.parse(u);
+      // La hora de la lectura (at) es la de Android: una lectura vieja deja de usarse a los 10 min en registrar().
+      gps = { latitud: l.latitud, longitud: l.longitud, precision_m: l.precision_m, at: l.at };
+      $('chip-gps').textContent = `GPS ±${gps.precision_m} m`;
+      $('chip-gps').className = 'chip ok';
+    };
+    leer();
+    setInterval(leer, 3000);
+    return;
+  }
   if (!('geolocation' in navigator)) { $('chip-gps').textContent = 'Sin GPS'; return; }
   navigator.geolocation.watchPosition(
     (p) => {
@@ -310,7 +339,8 @@ function iniciarGps() {
       $('chip-gps').textContent = `GPS ±${gps.precision_m} m`;
       $('chip-gps').className = 'chip ok';
     },
-    () => { $('chip-gps').textContent = 'GPS sin permiso'; $('chip-gps').className = 'chip mal'; },
+    // Antes decía "sin permiso" para cualquier error; código 1 = sin permiso, lo demás = sin señal GPS.
+    (e) => { $('chip-gps').textContent = e.code === 1 ? 'GPS sin permiso' : 'Sin señal GPS'; $('chip-gps').className = 'chip mal'; },
     { enableHighAccuracy: true, maximumAge: 60000, timeout: 30000 },
   );
 }
@@ -627,6 +657,8 @@ async function registrar({ quien, reto, imagen, tipo, descriptor }) {
     descriptor: vector(descriptor),
   };
   await tx('cola', 'readwrite', (s) => s.put(checada));
+  // APK: copia nativa para que Android la suba aunque cierren la app.
+  APK?.guardarPendiente(JSON.stringify(checada));
   // "Últimas checadas" en pantalla y sugerencia del siguiente tipo (sin vector).
   await tx('locales', 'readwrite', (s) => s.put({
     id: checada.id, empleado_id: quien?.emp.id ?? null, tipo, checada_at: checada.checada_at,
@@ -707,11 +739,14 @@ async function enviarCola() {
       // Las aceptadas (reconocidas o "sin reconocer") salen de la cola junto con
       // su vector. Las que el servidor rechazó (mal formadas) se reintentan
       // unas veces y luego se descartan para no trabar la cola.
+      const descartadas = cola.filter((c) => !aceptadas.has(c.id) && (c.intentos || 0) + 1 >= MAX_INTENTOS).map((c) => c.id);
       await tx('cola', 'readwrite', (s) => cola.forEach((c) => {
         if (aceptadas.has(c.id)) s.delete(c.id);
         else if ((c.intentos || 0) + 1 >= MAX_INTENTOS) s.delete(c.id);
         else s.put({ ...c, intentos: (c.intentos || 0) + 1 });
       }));
+      // APK: lo que ya subió (o se descartó) tampoco lo tiene que mandar Android.
+      APK?.quitarPendientes(JSON.stringify([...aceptadas, ...descartadas]));
       enLinea = true;
       if (aceptadas.size < cola.length) {
         console.warn('Checadas no aceptadas:', cola.filter((c) => !aceptadas.has(c.id)).map((c) => c.id));
@@ -915,7 +950,8 @@ $('t-desvincular').onclick = async () => {
   await borrarTodo('Tablet desvinculada.');
 };
 
-if ('serviceWorker' in navigator && !LOCAL) navigator.serviceWorker.register('sw.js');
+// En el APK no hace falta service worker: los archivos ya vienen dentro de la app.
+if ('serviceWorker' in navigator && !LOCAL && !APK) navigator.serviceWorker.register('sw.js');
 
 // ------------------------------------------------------------------ arranque
 // Al final: así todo lo de arriba ya está declarado.
