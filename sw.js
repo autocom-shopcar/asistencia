@@ -4,7 +4,8 @@
 //     se actualiza en segundo plano. Antes iba "red primero": con señal débil
 //     la petición se quedaba colgada y la app no abría. Las versiones nuevas
 //     llegan igual: al cambiar CACHE se descarga todo otra vez al instalar.
-const CACHE = 'asistencia-v3';
+// v3.1: corrige la sincronización en tablets con Chrome viejo (falla de Apizaco).
+const CACHE = 'asistencia-v3-1';
 const ARCHIVOS = ['./', 'index.html', 'styles.css', 'app.js', 'config.js', 'manifest.webmanifest',
   'lib/face-api.esm.js',
   'modelos/tiny_face_detector_model-weights_manifest.json', 'modelos/tiny_face_detector_model.bin',

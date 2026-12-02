@@ -11,7 +11,7 @@
 // manda; ya no descarga ni guarda los rostros del personal. El único vector que
 // llega a tocar el dispositivo es el de cada checada mientras espera en la cola
 // para enviarse (se borra en cuanto el servidor la acepta, y con el borrado por
-// desvinculación o por 72 h sin contacto).
+// desvinculación o por 7 días sin contacto).
 //  * Con señal: asistencia_kiosco_identificar dice quién es → prueba de vida →
 //    confirmar tipo. Al enviar, el servidor vuelve a identificar con el vector.
 //  * Sin señal: prueba de vida → tipo con botones (sin sugerencia) → se guarda
@@ -20,7 +20,7 @@
 import * as faceapi from './lib/face-api.esm.js';
 
 // En el APK se reporta "-apk" (Shop Car → Tablets muestra la versión de cada una).
-const VERSION = 'asistencia-3' + (window.AndroidAsistencia ? '-apk' : '');
+const VERSION = 'asistencia-3.1' + (window.AndroidAsistencia ? '-apk' : '');
 const CFG = window.SHOPCAR;
 
 // Misma persona antes y después de la prueba de vida (comparación local entre
@@ -38,9 +38,10 @@ let descansoSinSenal = [];     // [{ descriptor, hasta }] solo en memoria, para 
 const JORNADA_H = 16;          // checadas más viejas ya no cuentan para sugerir el tipo
 const REFRESCO_DATOS_MS = 10 * 60 * 1000;
 const ENVIO_MS = 20 * 1000;
-// Autodestrucción: si pasan 72 h sin hablar con el servidor (tablet perdida o
+// Autodestrucción: si pasan 7 días sin hablar con el servidor (tablet perdida o
 // robada), se borra todo lo local, aunque se pierdan checadas sin enviar.
-const SIN_CONTACTO_MAX_MS = 72 * 3600 * 1000;
+// v3.1 (2026-12-04): antes 72 h; se amplió por las unidades móviles sin señal.
+const SIN_CONTACTO_MAX_MS = 7 * 24 * 3600 * 1000;
 const CLAVE_TOKEN = 'asistencia-token';
 const CLAVE_CONTACTO = 'asistencia-ultimo-contacto';
 
@@ -106,7 +107,7 @@ const todos = (store) => tx(store, 'readonly', (s) => s.getAll());
 // ------------------------------------------------------------------ borrado local
 // Borra TODO lo de esta app en la tablet: token, IndexedDB "asistencia" y las
 // cachés de su service worker. Se usa si Shop Car desvinculó la tablet (code
-// 28000) o si pasaron 72 h sin contacto.
+// 28000) o si pasaron 7 días sin contacto.
 // OJO: en autocom-shopcar.github.io todas las apps comparten el mismo origen
 // (localStorage y cachés), así que solo se borra lo que empieza con
 // "asistencia"; nunca localStorage.clear() ni todas las cachés (sería borrar
@@ -139,7 +140,7 @@ async function borrarTodo(motivo) {
   $('re-vincular').onclick = () => location.reload();
 }
 const MSG_DESVINCULADA = 'Esta tablet fue desvinculada desde Shop Car.';
-const MSG_SIN_CONTACTO = 'Esta tablet pasó más de 72 horas sin conectarse a Shop Car.';
+const MSG_SIN_CONTACTO = 'Esta tablet pasó más de 7 días sin conectarse a Shop Car.';
 
 function revisarSinContacto() {
   // APK: si el servicio de Android subió checadas con la app cerrada, eso
@@ -159,22 +160,43 @@ function revisarSinContacto() {
 // (con fotos) tiene más margen.
 const ESPERA_MS = { asistencia_kiosco_identificar: 6000, asistencia_kiosco_checar: 30000 };
 const ESPERA_DEFAULT_MS = 15000;
+
+// v3.1 (2026-12-04) — FALLA DE APIZACO: AbortSignal.timeout solo existe desde
+// Chrome 103. En una tablet con Chrome más viejo lanzaba TypeError ANTES de
+// llamar al servidor y la app lo tomaba como "sin señal": checaba sin red y la
+// cola nunca se subía aunque hubiera internet. Ahora: tiempo máximo con
+// AbortController (Chrome 66+), y "sin señal" es SOLO una falla de red real
+// (clase SinSenal); cualquier otro error se ve como error, no se esconde.
+class SinSenal extends Error {}
+function limiteDeEspera(ms) {
+  if (typeof AbortSignal.timeout === 'function') return AbortSignal.timeout(ms);
+  const c = new AbortController();
+  setTimeout(() => c.abort(), ms);
+  return c.signal;
+}
 async function rpc(nombre, args) {
-  if (PRUEBA_SIN_SENAL && nombre !== 'asistencia_kiosco_vincular') throw new TypeError('Sin señal (prueba)');
-  const r = await fetch(`${CFG.url}/rest/v1/rpc/${nombre}`, {
-    method: 'POST',
-    headers: { apikey: CFG.anonKey, Authorization: `Bearer ${CFG.anonKey}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify(args),
-    signal: AbortSignal.timeout(ESPERA_MS[nombre] ?? ESPERA_DEFAULT_MS),
-  });
-  const texto = await r.text();
+  if (PRUEBA_SIN_SENAL && nombre !== 'asistencia_kiosco_vincular') throw new SinSenal('Sin señal (prueba)');
+  const signal = limiteDeEspera(ESPERA_MS[nombre] ?? ESPERA_DEFAULT_MS);
+  let r, texto;
+  try {
+    r = await fetch(`${CFG.url}/rest/v1/rpc/${nombre}`, {
+      method: 'POST',
+      headers: { apikey: CFG.anonKey, Authorization: `Bearer ${CFG.anonKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(args),
+      signal,
+    });
+    texto = await r.text();
+  } catch (e) {
+    // fetch solo falla así por red caída o por el tiempo máximo.
+    throw new SinSenal(e?.message || 'Sin señal');
+  }
   let cuerpo = null;
   try {
     cuerpo = texto ? JSON.parse(texto) : null;
   } catch {
     // Llegó algo que no es de Shop Car (p. ej. la página de un portal de wifi):
     // se trata igual que sin señal.
-    throw new TypeError('Respuesta que no es de Shop Car');
+    throw new SinSenal('Respuesta que no es de Shop Car');
   }
   if (!r.ok) {
     // Incluye el PIN incorrecto (401) y la tablet bloqueada por intentos (423):
@@ -186,12 +208,23 @@ async function rpc(nombre, args) {
     if (e.code === '28000' && 'p_token' in args) borrarTodo(MSG_DESVINCULADA);
     throw e;
   }
-  // Contacto exitoso con el servidor: reinicia la cuenta de 72 h.
+  // Contacto exitoso con el servidor: reinicia la cuenta de 7 días.
   if ('p_token' in args || nombre === 'asistencia_kiosco_vincular') localStorage.setItem(CLAVE_CONTACTO, String(Date.now()));
   return cuerpo;
 }
 // fetch falló (no hay red) o se acabó el tiempo de espera (señal débil).
-const sinSenal = (e) => e instanceof TypeError || e?.name === 'TimeoutError' || e?.name === 'AbortError';
+const sinSenal = (e) => e instanceof SinSenal;
+
+// crypto.randomUUID solo existe desde Chrome 92: en tablets viejas la checada no
+// se podía ni guardar. Mismo formato (UUID v4) con getRandomValues.
+function nuevoId() {
+  if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+  const b = crypto.getRandomValues(new Uint8Array(16));
+  b[6] = (b[6] & 0x0f) | 0x40;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  const h = [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
 
 // ------------------------------------------------------------------ estado
 let token = localStorage.getItem(CLAVE_TOKEN);
@@ -646,7 +679,7 @@ async function registrar({ quien, reto, imagen, tipo, descriptor }) {
   // Cada checada lleva el vector de la cara (después de la prueba de vida): el
   // servidor decide quién es; no se manda empleado_id (lo ignoraría).
   const checada = {
-    id: crypto.randomUUID(),
+    id: nuevoId(), // v3.1: también en Chrome < 92
     tipo,
     checada_at: ahora.toISOString(),
     latitud: fresco?.latitud ?? null,
@@ -724,29 +757,30 @@ function hablar(texto) {
 }
 
 // ------------------------------------------------------------------ envío
-const MAX_INTENTOS = 5;
 let enviando = false;
 async function enviarCola() {
   if (enviando || !token || borrada) return;
   enviando = true;
   try {
     for (;;) {
-      const cola = (await todos('cola')).sort((a, b) => a.checada_at.localeCompare(b.checada_at)).slice(0, 10); // v3: lotes chicos (antes 50) para que suban con señal débil
+      // v3.1: las que el servidor no ha aceptado (más intentos) van al final, así
+      // nunca traban a las nuevas. Lotes de 10 para que suban con señal débil.
+      const cola = (await todos('cola'))
+        .sort((a, b) => (a.intentos || 0) - (b.intentos || 0) || a.checada_at.localeCompare(b.checada_at))
+        .slice(0, 10);
       if (!cola.length) break;
       // Al servidor solo va lo que espera (sin el contador de intentos local).
       const lote = cola.map(({ intentos, ...c }) => c);
       const aceptadas = new Set(await rpc('asistencia_kiosco_checar', { p_token: token, p_checadas: lote }));
       // Las aceptadas (reconocidas o "sin reconocer") salen de la cola junto con
-      // su vector. Las que el servidor rechazó (mal formadas) se reintentan
-      // unas veces y luego se descartan para no trabar la cola.
-      const descartadas = cola.filter((c) => !aceptadas.has(c.id) && (c.intentos || 0) + 1 >= MAX_INTENTOS).map((c) => c.id);
+      // su vector. v3.1: las que el servidor no aceptó YA NO se descartan a los
+      // 5 intentos (se perdían en silencio): se quedan y se siguen reintentando.
       await tx('cola', 'readwrite', (s) => cola.forEach((c) => {
         if (aceptadas.has(c.id)) s.delete(c.id);
-        else if ((c.intentos || 0) + 1 >= MAX_INTENTOS) s.delete(c.id);
         else s.put({ ...c, intentos: (c.intentos || 0) + 1 });
       }));
-      // APK: lo que ya subió (o se descartó) tampoco lo tiene que mandar Android.
-      APK?.quitarPendientes(JSON.stringify([...aceptadas, ...descartadas]));
+      // APK: lo que ya subió tampoco lo tiene que mandar Android.
+      APK?.quitarPendientes(JSON.stringify([...aceptadas]));
       enLinea = true;
       if (aceptadas.size < cola.length) {
         console.warn('Checadas no aceptadas:', cola.filter((c) => !aceptadas.has(c.id)).map((c) => c.id));
