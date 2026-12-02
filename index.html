@@ -26,6 +26,7 @@
         <button class="btn primario grande" type="submit">Vincular</button>
       </form>
       <p id="msg-vincular" class="msg"></p>
+      <p class="version-app"></p>
     </div>
   </section>
 
@@ -58,6 +59,8 @@
         <div id="instruccion" class="instruccion">Acércate a la cámara</div>
         <div id="detalle" class="detalle"></div>
         <div id="ultimas" class="ultimas"></div>
+        <!-- v3.2: versión visible, para saber si la tablet ya se actualizó -->
+        <div class="version-app"></div>
       </aside>
     </main>
 
@@ -95,6 +98,7 @@
     </header>
     <nav class="pestanas">
       <button data-tab="rostros" class="activa">Registrar rostros</button>
+      <button data-tab="ubicacion">Ubicación</button>
       <button data-tab="tablet">Tablet</button>
     </nav>
 
@@ -110,7 +114,22 @@
       </div>
     </div>
 
-    <!-- La pestaña "Ubicación" se quitó: la geocerca se fija en Shop Car (migración 237). -->
+    <!-- v3.2 (migración 261): el supervisor ENVÍA la ubicación de la localidad y en
+         Shop Car se valida; hasta entonces la geocerca no cambia. -->
+    <div id="tab-ubicacion" class="tab oculto">
+      <div class="tarjeta">
+        <h2>Ubicación de la localidad</h2>
+        <p class="sub">Párate en la entrada de la localidad, en un lugar abierto, y espera a que el GPS sea preciso. Se envía a Shop Car para que la validen; la geocerca no cambia hasta entonces.</p>
+        <dl class="datos">
+          <dt>GPS ahora</dt><dd id="u-gps">—</dd>
+          <dt>Geocerca actual</dt><dd id="u-actual">—</dd>
+        </dl>
+        <div class="botones">
+          <button id="u-enviar" class="btn primario" disabled>Enviar ubicación a Shop Car</button>
+        </div>
+        <p id="u-msg" class="msg"></p>
+      </div>
+    </div>
 
     <div id="tab-tablet" class="tab oculto">
       <div class="tarjeta">

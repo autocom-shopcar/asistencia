@@ -172,3 +172,7 @@ input[type=number], input[type=password], .buscar {
   .dos { grid-template-columns: 1fr; }
   .lista { max-height: 40dvh; }
 }
+
+/* v3.2: versión visible (kiosco y pantalla de vincular) */
+.version-app { margin-top: auto; padding-top: 12px; color: var(--suave); font-size: 13px; opacity: .8; }
+.tipos.dos .btn { min-height: 96px; font-size: 26px; }

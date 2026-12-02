@@ -20,7 +20,7 @@
 import * as faceapi from './lib/face-api.esm.js';
 
 // En el APK se reporta "-apk" (Shop Car → Tablets muestra la versión de cada una).
-const VERSION = 'asistencia-3.1' + (window.AndroidAsistencia ? '-apk' : '');
+const VERSION = 'asistencia-3.2' + (window.AndroidAsistencia ? '-apk' : '');
 const CFG = window.SHOPCAR;
 
 // Misma persona antes y después de la prueba de vida (comparación local entre
@@ -45,13 +45,17 @@ const SIN_CONTACTO_MAX_MS = 7 * 24 * 3600 * 1000;
 const CLAVE_TOKEN = 'asistencia-token';
 const CLAVE_CONTACTO = 'asistencia-ultimo-contacto';
 
+// Nombres de todos los tipos (las checadas viejas pueden traer los de comida).
 const TIPOS = {
   ENTRADA: 'Entrada',
   SALIDA_COMIDA: 'Salida a comer',
   REGRESO_COMIDA: 'Regreso de comer',
   SALIDA: 'Salida',
 };
-const SIGUIENTE = { ENTRADA: 'SALIDA_COMIDA', SALIDA_COMIDA: 'REGRESO_COMIDA', REGRESO_COMIDA: 'SALIDA', SALIDA: 'ENTRADA' };
+// v3.2 (2026-12-02, pedido de Christian): en la tablet solo se checa Entrada y
+// Salida; ya no hay botones de comida.
+const TIPOS_BOTON = ['ENTRADA', 'SALIDA'];
+const SIGUIENTE = { ENTRADA: 'SALIDA', SALIDA_COMIDA: 'SALIDA', REGRESO_COMIDA: 'SALIDA', SALIDA: 'ENTRADA' };
 const RETOS = ['PARPADEO', 'GIRO_IZQUIERDA', 'GIRO_DERECHA'];
 const TEXTO_RETO = {
   PARPADEO: 'Parpadea dos veces',
@@ -319,10 +323,17 @@ async function descargarDatos() {
   pintarRed();
 }
 
+// v3.2: versión visible en el kiosco y al vincular ("Versión 3.2 · APK").
+function pintarVersion() {
+  const texto = `Versión ${VERSION.replace('asistencia-', '').replace('-apk', '')}${APK ? ' · APK' : ''}`;
+  for (const el of document.querySelectorAll('.version-app')) el.textContent = texto;
+}
+
 function pintarEncabezado() {
   if (!datos) return;
   $('k-localidad').textContent = datos.kiosco.localidad;
   $('k-tablet').textContent = `${datos.kiosco.nombre} · ${conRostro()} de ${datos.empleados.length} con rostro`;
+  pintarVersion();
   $('a-tablet').textContent = `${datos.kiosco.localidad} · ${datos.kiosco.nombre}`;
 }
 
@@ -643,6 +654,7 @@ function confirmar({ quien, reto, foto: imagen, descriptor }) {
       : '';
 
     const cont = $('c-tipos');
+    cont.className = 'tipos dos'; // v3.2: solo Entrada y Salida, botones más grandes
     cont.innerHTML = '';
     let terminado = false;
     const fin = async (tipo) => {
@@ -653,7 +665,7 @@ function confirmar({ quien, reto, foto: imagen, descriptor }) {
       if (tipo) await registrar({ quien, reto, imagen, tipo, descriptor });
       listo();
     };
-    for (const [tipo, nombre] of Object.entries(TIPOS)) {
+    for (const [tipo, nombre] of TIPOS_BOTON.map((t) => [t, TIPOS[t]])) {
       const b = document.createElement('button');
       b.className = `btn${tipo === sugerido ? ' sugerido' : ''}`;
       b.textContent = nombre;
@@ -830,6 +842,7 @@ function abrirSupervisor() {
 function salirSupervisor() {
   clearTimeout(abrirSupervisor.t);
   pinSupervisor = null;
+  clearInterval(pestana.ubicacion);
   detenerRegistro();
   pantalla('pantalla-kiosco');
   estado = { fase: 'espera' };
@@ -842,8 +855,52 @@ function pestana(id) {
   for (const b of document.querySelectorAll('.pestanas button')) b.classList.toggle('activa', b.dataset.tab === id);
   for (const t of document.querySelectorAll('.tab')) t.classList.toggle('oculto', t.id !== `tab-${id}`);
   if (id === 'tablet') pintarTablet();
+  clearInterval(pestana.ubicacion);
+  if (id === 'ubicacion') { $('u-msg').textContent = ''; pintarUbicacion(); pestana.ubicacion = setInterval(pintarUbicacion, 2000); }
   if (id !== 'rostros') detenerRegistro();
 }
+
+// --- ubicación (v3.2, migración 261): el supervisor la propone; Shop Car la valida.
+const PRECISION_MAX_M = 200; // igual que el servidor
+const metros = (a1, o1, a2, o2) => {
+  const r = (g) => (g * Math.PI) / 180;
+  const a = Math.sin(r(a2 - a1) / 2) ** 2 + Math.cos(r(a1)) * Math.cos(r(a2)) * Math.sin(r(o2 - o1) / 2) ** 2;
+  return 2 * 6371000 * Math.asin(Math.sqrt(a));
+};
+function pintarUbicacion() {
+  const k = datos?.kiosco;
+  const fresco = gps && Date.now() - gps.at < 2 * 60 * 1000 ? gps : null;
+  $('u-gps').textContent = fresco
+    ? `${fresco.latitud.toFixed(6)}, ${fresco.longitud.toFixed(6)} · ±${fresco.precision_m} m`
+    : 'Esperando señal de GPS…';
+  $('u-actual').textContent = k?.latitud != null
+    ? `${k.latitud.toFixed(6)}, ${k.longitud.toFixed(6)} · radio ${k.radio_m} m${fresco ? ` · estás a ${Math.round(metros(k.latitud, k.longitud, fresco.latitud, fresco.longitud))} m` : ''}`
+    : 'Sin geocerca todavía';
+  $('u-enviar').disabled = !fresco || fresco.precision_m > PRECISION_MAX_M;
+  if (fresco && fresco.precision_m > PRECISION_MAX_M && !$('u-msg').textContent) {
+    $('u-msg').className = 'msg';
+    $('u-msg').textContent = `El GPS todavía no es preciso (±${fresco.precision_m} m). Sal a un lugar abierto y espera.`;
+  }
+}
+$('u-enviar').onclick = async () => {
+  const msg = $('u-msg');
+  const g = gps;
+  if (!g) return;
+  msg.className = 'msg';
+  msg.textContent = 'Enviando…';
+  $('u-enviar').disabled = true;
+  try {
+    await rpc('asistencia_kiosco_proponer_ubicacion', {
+      p_token: token, p_pin: pinSupervisor, p_latitud: g.latitud, p_longitud: g.longitud, p_precision_m: g.precision_m,
+    });
+    msg.className = 'msg ok';
+    msg.textContent = 'Enviada. En Shop Car (Asistencia → Tablets y geocercas) la deben validar para fijar la geocerca.';
+  } catch (e) {
+    msg.textContent = sinSenal(e) ? 'Sin internet: enviar la ubicación necesita señal.' : e.message;
+  } finally {
+    pintarUbicacion();
+  }
+};
 for (const b of document.querySelectorAll('.pestanas button')) b.onclick = () => pestana(b.dataset.tab);
 
 // --- rostros
@@ -990,6 +1047,7 @@ if ('serviceWorker' in navigator && !LOCAL && !APK) navigator.serviceWorker.regi
 // ------------------------------------------------------------------ arranque
 // Al final: así todo lo de arriba ya está declarado.
 iniciarReloj();
+pintarVersion();
 await limpiarVectoresViejos();
 if (!revisarSinContacto()) {
   pintarUltimas();

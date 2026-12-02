@@ -5,7 +5,8 @@
 //     la petición se quedaba colgada y la app no abría. Las versiones nuevas
 //     llegan igual: al cambiar CACHE se descarga todo otra vez al instalar.
 // v3.1: corrige la sincronización en tablets con Chrome viejo (falla de Apizaco).
-const CACHE = 'asistencia-v3-1';
+// v3.2: versión visible, solo Entrada y Salida, el supervisor envía la ubicación.
+const CACHE = 'asistencia-v3-2';
 const ARCHIVOS = ['./', 'index.html', 'styles.css', 'app.js', 'config.js', 'manifest.webmanifest',
   'lib/face-api.esm.js',
   'modelos/tiny_face_detector_model-weights_manifest.json', 'modelos/tiny_face_detector_model.bin',
